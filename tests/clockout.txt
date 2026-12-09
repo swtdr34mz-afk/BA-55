@@ -1,0 +1,16 @@
+# CLOCK OUT: PLAY sends START and the clock (24 a quarter) over USB, stopping sends STOP; a clock / START coming in
+# from outside silences it (no echo back to the device that leads)
+wait 2600
+expect clocks_out 0
+tap PLAY
+wait 1000
+expect clocks_out 55
+expect_out USB FA
+tap PLAY
+wait 600
+expect clocks_out 55
+expect_out USB FC
+midi FA0F
+midi F80F
+wait 200
+expect clocks_out 55
