@@ -1,0 +1,22 @@
+# MIDI CC and PROGRAM CHANGE (the scheme of every swtdr34mz FM-1 firmware: CC 20-23 the first page's knobs, then 4 a page)
+#   build/host/ba55_host tests/midi.txt build/host
+wait 3000
+expect slot 0
+midi C0 02 00
+wait 50
+expect slot 2
+midi C0 00 00
+wait 50
+expect slot 0
+# VCF (the second page): CC 24 its CUTOFF
+midi B0 18 00
+wait 50
+expect cutoff 0
+midi B0 18 7F
+wait 50
+expect cutoff 127
+expect edited 1
+# FX (the twelfth page in the list): CC 105 its fourth knob, the REVERB MIX
+midi B0 69 40
+wait 50
+expect rvmix 64

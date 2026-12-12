@@ -695,6 +695,63 @@ static int32_t knob_step(int k, int32_t e)
 }
 
 static int coarse(int k, int32_t e);
+/* MIDI CC, dasselbe Schema in jeder swtdr34mz-FM-1-Firmware: die vier Regler jeder Seite, in der Reihenfolge der Seiten,
+ * ab CC 20 bis 63, danach weiter ab CC 102 (ab 64 liegen Pedale und die üblichen Controller); 0..127 über den ganzen Weg.
+ * Die Step-Seiten und SETTINGS sind nicht dabei. PROGRAM CHANGE: der Slot. Sie kommen im Audio-Interrupt an und werden
+ * in app_frame erledigt. */
+#define CQ 32
+static volatile uint32_t cq[CQ], cq_w, cq_r;
+static const uint8_t CC_PAGES[] = {PG_VCO, PG_VCF, PG_ENV, PG_LFO, PG_LFO2, PG_PATT, PG_RND, PG_SCALE, PG_ARP, PG_GRV,
+                                   PG_GSET, PG_FX, PG_RV};
+#define NCC_PAGES (int)(sizeof CC_PAGES)
+static void cc_in(uint32_t n, uint32_t v)
+{
+    int i = n >= 20u && n < 64u ? (int)n - 20 : n >= 102u && n < 120u ? 44 + (int)n - 102 : -1, k;
+    kdef d;
+    if (i < 0 || i >= 4 * NCC_PAGES)
+        return;
+    k = i % 4;
+    d = PAGE_K[CC_PAGES[i / 4]][k];
+    if (d.kind == K_PARAM) {
+        int x = (int)v;
+        if (BA_PARAMS[d.id].kind == MK_LIST)
+            x = ba_list_value(d.id, ba_list_index(d.id, x));
+        else if (BA_PARAMS[d.id].kind == MK_SW)
+            x = v >= 64u ? 127 : 0;
+        if (x == edit.p[d.id])
+            return;
+        edit.p[d.id] = (uint8_t)x;
+        if (d.id == P_LAST && ui.ssel >= ba_seq_len(&eng))
+            ui.ssel = (uint8_t)(ba_seq_len(&eng) - 1);
+        edited();
+    } else if (d.kind == K_TEMPO) {
+        edit.bpm = (uint16_t)(30 + ((int)v * 270 + 63) / 127);
+        edited();
+    } else if (d.kind == K_GRV) {
+        if (d.id == GV_STYLE)
+            set.grv.style = (uint8_t)(((int)v * (BA_NSTYLES - 1) + 63) / 127);
+        else
+            *grv_field(d.id) = (uint8_t)v;
+        dirty();
+    } else
+        return;
+    if (CC_PAGES[i / 4] == ui.page)
+        ui.knob_at[k] = plat_ms();
+    ui.redraw |= R_ALL;
+}
+static void slot_load(int s);
+static void cc_queue(void)
+{
+    while (cq_r != cq_w) {
+        uint32_t q = cq[cq_r % CQ];
+        cq_r++;
+        if ((q >> 8 & 0xF0u) == 0xB0u)
+            cc_in(q >> 16 & 0x7Fu, q >> 24 & 0x7Fu);
+        else if ((q >> 16 & 0x7Fu) < NSLOTS)
+            slot_load((int)(q >> 16 & 0x7Fu));
+    }
+}
+
 static void knob_turn(int k, int32_t e)
 {
     kdef d = kdef_of(k);
@@ -2343,6 +2400,8 @@ static void midi_in(void)                /* im Audio-Interrupt: Noten, Pitch Ben
             ba_bend(&eng, (int)(d2 << 7 | d1));
         else if (ty == 0xB0u && (d1 == 123u || d1 == 120u))
             ba_all_off(&eng);
+        else if ((ty == 0xB0u || ty == 0xC0u) && cq_w - cq_r < CQ)
+            cq[cq_w++ % CQ] = pkt;       /* die Regler (CC 20 ...), PROGRAM CHANGE: für app_frame */
     }
 }
 
@@ -2462,6 +2521,7 @@ void app_frame(void)
         ui.redraw = R_ALL;
     }
     input();
+    cc_queue();                          /* MIDI CC / PROGRAM CHANGE */
     lights();
     ui.frame++;
     if (ann_on() && ann_where()) {
@@ -2553,6 +2613,14 @@ void app_frame(void)
 #ifdef PLAT_HOST
 int app_expect(const char *what, int *got)
 {
+    if (!strcmp(what, "cutoff")) {
+        *got = edit.p[P_CUTOFF];
+        return 1;
+    }
+    if (!strcmp(what, "rvmix")) {
+        *got = edit.p[P_RVMIX];
+        return 1;
+    }
     if (!strncmp(what, "batt", 4) && what[4] >= '0' && what[4] <= '9') {   /* battN: den Akku vorgeben (Tests) */
         ui.batt_test = (uint8_t)(what[4] - '0');
         *got = 0;
