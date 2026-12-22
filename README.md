@@ -19,14 +19,16 @@ Built on [fm1-base](https://github.com/charlesvestal/fm1-base) and [felucca-bsp]
 
 ## The sound
 
-- **VCO**: WAVE (triangle, saw, square), **SUB** (a square an octave down, as from a transistor divider), **NOISE**
+- **VCO**: WAVE (triangle, saw, square), **SUB** (a square an octave down, as from a transistor divider; its tone opens with its level), **NOISE**
   into the filter (with the triangle on a low note and noise fully up: hi-hats, as the DB-01's manual suggests).
-- **DETUNE** blends in a copy shifted through a bucket-brigade line. Turned further, its inner LFO runs faster;
+- **DETUNE** blends in two copies from bucket-brigade lines, one up while the other goes down. Turned further, their
+  inner LFO runs faster;
   fully up it becomes FM madness.
 - **OVERDRIVE** is a blend from the clean sound to the overdrive stage (also on ALGORITHM).
 - **FM LVL**: how far the LFO moves the VCO's pitch (far off pitch when high; the LFO reaches audio rate).
 - **VCF**: CUTOFF, RESO (fully up it self-oscillates), the envelope's **DECAY** and **DEPTH**, and **MODE** low-pass /
-  band-pass. A 12 dB state-variable filter whose two integrators saturate, in the spirit of the Polivoks / Acidbox.
+  band-pass. A 12 dB filter in the spirit of the Polivoks / Acidbox: its two op-amp
+  integrators can only move so fast (their input saturates), and the low-pass keeps its bass at any resonance.
 - **VCA**: **RELEASE** of a sustain-release envelope that follows the gate. Fully up the VCA stays open: a drone synth.
 - **LFO**: RATE (0.05 Hz to audio rate, or in tempo with SYNC), **LFO LVL** to the cutoff, SHAPE (sine, triangle, saw,
   ramp, square, triple decay saw, saw + triangle, triple ramp, S&H, noise), RESET on every gate.
@@ -189,6 +191,13 @@ pages in their order, from CC 20 up; 0..127 spread over the knob's range.
 | REVERB | 106 | 107 | 108 | 109 |
 
 **PROGRAM CHANGE** 0..n picks the slot (1 = the second, and so on). The pages after the eleventh go on at CC 102 (64 and up are the pedals and the usual controllers). The step pages and SETTINGS are left out; with a MIDI channel set, only that one.
+
+## v1.0: a new sound engine
+- The voice is rebuilt after the original's signal path: far more bass, bite and squelch. Your sounds stay, but they come out fatter and more resonant
+- **RESONANCE** works along the whole knob now, from creamy to screaming to self-oscillation, and the low-pass keeps its bass (the old filter leaked: the knob did next to nothing and low cutoffs lost up to 12 dB of the lows)
+- **SUB** adds weight below instead of pushing the root note away, and opens up in tone as you turn it
+- **DETUNE**: two bucket-brigade lines moving against each other, from a slow swarm to FM madness
+- **OVERDRIVE**: a blend into a hot, uneven clipping stage that leaves the lows solid
 
 ## v0.4.0: MIDI CC
 

@@ -35,6 +35,9 @@ jobs:
           sudo apt-get install -y -q libtinfo5 libncurses5 xz-utils
           pip install -q Pillow fonttools
 
+      - name: The voice, measured (resonance, bass, SUB, stability)
+        run: gcc -O2 -Idsp tests/voice_test.c dsp/ba55_core.c -lm -o /tmp/voice_test && /tmp/voice_test
+
       - name: Host simulator tests
         continue-on-error: true      # a failing test is shown in the log but does not stop the firmware build
         run: |
