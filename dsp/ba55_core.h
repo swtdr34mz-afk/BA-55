@@ -184,7 +184,8 @@ typedef struct {
     /* DETUNE */
     float bbd[BA_BBD_N];
     int bbd_w;
-    float bbd_ph, bbd_lp;
+    float bbd_ph, bbd_lp, bbd_lp2;
+    float sub_lp, od_lo, od_hi;          /* SUB: sein Tiefpass; OVERDRIVE: die Tiefen, die Höhen */
     /* LFO */
     float lfo_ph, lfo_out, lfo_sh, lfo_tgt;
     /* umgerechnet */

@@ -44,17 +44,35 @@ static inline float vco(float ph, float dt, int w)
     }
 }
 
-/* ---- das Filter: ein State-Variable-Filter (12 dB) im Geist des Polivoks / der Acidbox. Die beiden Integratoren
- *      sättigen wie die übersteuerten Verstärker im Original: bei viel Resonanz kippt es in ein rauhes, stabiles
- *      Pfeifen, ganz rechts schwingt es selbst. Tiefpass oder Bandpass. ---- */
-static inline float svf_run(ba_svf *f, float x, float g, float r, int bp)
+/* weiche Sättigung ohne Division (x - 4/27 x^3, ab 1.5 fest bei 1): billig genug für jede Stelle im Filter */
+static inline float cub(float x)
 {
-    float hp = (x - (2.0f * r + g) * f->s1 - f->s2) / (1.0f + 2.0f * r * g + g * g);
-    float b = g * hp + f->s1, l;
-    f->s1 = ba_soft(g * hp + b);
-    l = g * b + f->s2;
-    f->s2 = ba_soft(0.85f * (g * b + l)) * 1.1765f;
-    return bp ? b * 1.6f : l;
+    if (x > 1.5f)
+        return 1.0f;
+    if (x < -1.5f)
+        return -1.0f;
+    return x - 0.1481481f * x * x * x;
+}
+
+/* ---- das Filter: zwei Operationsverstärker als Integratoren wie im Polivok / in der Acidbox (12 dB). Knurren tut es,
+ *      weil so ein Verstärker nur begrenzt schnell ist: der EINGANG der Integratoren sättigt, nie ihr Speicher. (Das
+ *      Filter bis v0.4 sättigte den Speicher bei jedem Sample - ein Leck, das den Bass und fast die ganze Resonanz
+ *      fraß.) Die Dämpfung k wächst mit dem Pegel im Bandpass: die Resonanz singt, bleibt aber in Grenzen; k < 0
+ *      schwingt von selbst. Linear gelöst (eine Division für zwei Samples), danach die Sättigungen.
+ *      Dasselbe Filter, genauer gerechnet, hat das Plugin (BA-55-VST, dsp/ba55_db01.c). ---- */
+#define VCF_SLEW 1.7f
+#define VCF_ISLEW (1.0f / VCF_SLEW)
+#define VCF_BOUND 0.085f
+static inline float svf_run(ba_svf *f, float x, float g, float kk, float iv, int bp)   /* iv = 1 / (1 + g (kk + g)) */
+{
+    float a = x - f->s2, b, l;
+    b = (f->s1 + g * a) * iv;
+    b = f->s1 + g * (cub((a - (g + kk) * b + 0.12f) * VCF_ISLEW) * VCF_SLEW - 0.1199f);
+    b = ba_clamp(b, -6.0f, 6.0f);
+    l = f->s2 + g * VCF_SLEW * cub(b * VCF_ISLEW);
+    f->s1 = 2.0f * b - f->s1;
+    f->s2 = 2.0f * l - f->s2;
+    return bp ? b * 1.5f : l;
 }
 
 /* tan(pi * x) für x bis ~0.24 */
@@ -87,6 +105,14 @@ static inline float rnd_white(ba_engine *e)
     e->rs ^= e->rs >> 17;
     e->rs ^= e->rs << 5;
     return (float)(int32_t)e->rs * (1.0f / 2147483648.0f);
+}
+
+static inline float bbd_read(const ba_engine *e, float rd)
+{
+    int ri = (int)rd;
+    float fr = rd - (float)ri, a = e->bbd[(e->bbd_w - ri + BA_BBD_N) & (BA_BBD_N - 1)],
+          b = e->bbd[(e->bbd_w - ri - 1 + BA_BBD_N) & (BA_BBD_N - 1)];
+    return a + (b - a) * fr;
 }
 
 /* ---- umrechnen, wenn sich der Klang geändert hat ---- */
@@ -202,8 +228,8 @@ static void voice_render(ba_engine *e, float *out, int n)
         voice_update(e);
     for (i = 0; i < n; i += 8) {
         int j, c = n - i < 8 ? n - i : 8;
-        float lfo = lfo_step(e, c), pitch, f1, inc1, inc2, cut, res, r, g = 0.0f, comp = 1.0f, mixg;
-        float det = e->u_det, dmix, drate, ddep, dbase, drv = e->u_drive, drv_g, amp_base;
+        float lfo = lfo_step(e, c), pitch, f1, inc1, inc2, cut, res, k, g = 0.0f, kk = 0.0f, iv = 1.0f, dnorm, ks, xr;
+        float det = e->u_det, dmix, drate, ddep, dbase, drv = e->u_drive, amp_base;
         /* Glide / Slide und PITCH ENV, einmal pro Stück */
         e->pitch = e->pitch_to + (e->pitch - e->pitch_to) * e->glide_coef;
         e->pe *= e->pe_coef;
@@ -212,18 +238,21 @@ static void voice_render(ba_engine *e, float *out, int n)
         f1 = e->tune_hz * ba_exp2((pitch - 69.0f) * (1.0f / 12.0f) + e->drift);
         inc1 = ba_clamp(f1 * inv, 0.0f, 0.45f);
         inc2 = inc1 * 0.5f;              /* SUB: eine Oktave tiefer */
-        /* DETUNE: weiter rechts mehr Mischung und ein schnellerer innerer LFO; ganz rechts wird es FM */
-        dmix = ba_clamp(det * 2.2f, 0.0f, 1.0f) * 0.85f;
-        drate = 0.3f * ba_exp2(det * 7.0f);
-        ddep = (0.0015f + det * 0.002f) * srs;
-        dbase = 0.005f * srs;
-        mixg = 0.52f / (1.0f + 0.55f * e->u_sub + 0.35f * e->u_noise + 0.5f * dmix);
+        /* DETUNE: zwei Eimerketten, die eine wird kürzer, während die andere länger wird; weiter rechts mehr Mischung
+           und ein schnellerer innerer LFO, ganz rechts FM. Kurze Ketten (0.7 .. 3.7 ms): der Bass bleibt */
+        dmix = ba_clamp(det * 2.2f, 0.0f, 1.0f) * 0.75f;
+        dnorm = 1.0f / (1.0f + 0.45f * dmix);
+        drate = 0.35f * ba_exp2(det * 6.6f) * inv;
+        ddep = (0.0016f + 0.0014f * det) * srs;
+        dbase = 0.0007f * srs;
+        /* SUB: sein Tiefpass öffnet mit dem Pegel (~120 Hz .. 5 kHz) */
+        ks = 2.0f * BA_PI * 120.0f * ba_exp2(e->u_sub * 5.4f) * inv;
         /* das Filter: Cutoff, Hüllkurve, ACCENT, MOD-Spur, LFO */
         cut = e->u_cut + e->mod_cut + lfo * e->u_lfolvl + e->acc * 0.35f;
         res = ba_clamp(e->u_res + e->acc * 0.04f, 0.0f, 1.0f);
-        r = 1.0f - 0.99f * res * (2.0f - res);
+        xr = ba_clamp((res - 0.93f) * 14.2857f, 0.0f, 1.0f);
+        k = 1.7f * (1.0f - res) * ba_exp2(-1.3f * res) + 0.012f - 0.07f * xr;   /* ganz rechts unter 0: Pfeifen */
         amp_base = 1.0f + e->acc * 0.4f;     /* ACCENT: der VCA öffnet etwas weiter */
-        drv_g = 1.0f + drv * drv * 14.0f;
         for (j = 0; j < c; j++) {
             float y = 0.0f, ya = 0.0f, nz = rnd_white(e), amp;
             int sub;
@@ -244,43 +273,45 @@ static void voice_render(ba_engine *e, float *out, int n)
                 float fc = 20.0f * ba_exp2(cut + e->fenv * (e->u_fdep + e->acc * 1.2f));
                 fc = ba_clamp(fc, 15.0f, fmax);
                 g = svf_g(fc * inv);
-                comp = 1.0f + (1.0f - r) * (e->bp ? 0.6f : 0.3f);
+                kk = k + VCF_BOUND * e->vcf.s1 * e->vcf.s1;
+                iv = 1.0f / (1.0f + g * (kk + g));
             }
             for (sub = 0; sub < os; sub++) {
                 float ph1 = osc_step(&e->o1, inc1), ph2 = osc_step(&e->o2, inc2), v, d1 = ba_clamp(inc1, 1e-6f, 0.5f);
                 v = vco(ph1, d1, e->wave);
-                if (dmix > 0.001f) {     /* die Eimerkette: eine Kopie, deren Verzögerung schwingt (Tonhöhe schiebt sich) */
-                    float rd, fr, a, b, wet;
-                    int ri;
+                if (dmix > 0.001f) {
+                    float t;
                     e->bbd[e->bbd_w] = v;
-                    e->bbd_ph += drate / srs;
+                    e->bbd_ph += drate;
                     if (e->bbd_ph >= 1.0f)
                         e->bbd_ph -= 1.0f;
-                    rd = dbase + ddep * (1.0f - 4.0f * ba_abs(e->bbd_ph - 0.5f)) * 0.5f;
-                    ri = (int)rd;
-                    fr = rd - (float)ri;
-                    a = e->bbd[(e->bbd_w - ri + BA_BBD_N) & (BA_BBD_N - 1)];
-                    b = e->bbd[(e->bbd_w - ri - 1 + BA_BBD_N) & (BA_BBD_N - 1)];
-                    wet = a + (b - a) * fr;
-                    e->bbd_lp += (wet - e->bbd_lp) * 0.35f;   /* eine BBD klingt dunkler */
-                    v += e->bbd_lp * dmix;
+                    t = 1.0f - 2.0f * ba_abs(e->bbd_ph - 0.5f);
+                    e->bbd_lp += (bbd_read(e, dbase + ddep * t) - e->bbd_lp) * 0.37f;   /* eine BBD klingt dunkler */
+                    e->bbd_lp2 += (bbd_read(e, dbase * 1.6f + ddep * (1.0f - t)) - e->bbd_lp2) * 0.37f;
+                    v = (v + (e->bbd_lp + e->bbd_lp2) * dmix) * dnorm;
                     e->bbd_w = (e->bbd_w + 1) & (BA_BBD_N - 1);
                 }
-                v += square(ph2, ba_clamp(inc2, 1e-6f, 0.5f)) * e->u_sub * 0.95f + nz * e->u_noise;
-                y = svf_run(&e->vcf, v * mixg * comp * 1.4f + 1e-9f, g, r, e->bp);
+                e->sub_lp += (square(ph2, ba_clamp(inc2, 1e-6f, 0.5f)) - e->sub_lp) * ks;
+                v += e->sub_lp * e->u_sub * 1.15f + nz * e->u_noise * 1.8f;
+                /* der Mischer fährt heiß ins Filter: was dazukommt, kommt dazu und rundet sich ab */
+                y = svf_run(&e->vcf, 2.4f * cub(v * (0.95f / 2.4f)) + 1e-9f, g, kk, iv, e->bp);
                 if (!sub)
                     ya = y;
             }
             if (os == 2)
                 y = hb_push(e, ya, y);
-            if (drv > 0.002f) {          /* OVERDRIVE: vom trockenen Klang zur Übersteuerung überblenden */
-                float od = ba_soft(y * drv_g * 2.2f + 0.15f) - ba_soft(0.15f);
-                y = y * (1.0f - drv) + od * drv * 0.62f;
+            if (drv > 0.002f) {          /* OVERDRIVE: ein Regler zwischen dem sauberen und dem übersteuerten Klang. Die
+                                            Tiefen (unter ~250 Hz) gehen leiser hinein und kommen sauber dazu */
+                float od;
+                e->od_lo += (y - e->od_lo) * 0.0356f;
+                od = ba_soft((y - 0.75f * e->od_lo) * 4.5f + 0.22f) - 0.2166f;
+                e->od_hi += (od - e->od_hi) * 0.63f;
+                y += ((e->od_hi * 0.95f + 0.75f * e->od_lo) * 1.42f - y) * drv;
             }
-            amp = e->venv * amp_base;
+            amp = e->venv * amp_base * 0.43f;
             y *= amp;
             {   /* DC-Blocker */
-                float d = y - e->dc_x + 0.995f * e->dc_y;
+                float d = y - e->dc_x + 0.99943f * e->dc_y;   /* 4 Hz: 35 Hz nahmen den tiefen Noten Gewicht */
                 e->dc_x = y;
                 e->dc_y = ba_abs(d) < 1e-15f ? 0.0f : d;
                 out[i + j] = d;
